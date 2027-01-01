@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Robot Camera Feed</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #090d16;
+      color: #e2e8f0;
+      font-family: system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+    }
+    video {
+      width: min(92vw, 720px);
+      aspect-ratio: 4 / 3;
+      border-radius: 14px;
+      border: 1px solid #334155;
+      background: #000;
+      transform: scaleX(-1);
+      object-fit: cover;
+    }
+    .bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    select, button {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+    }
+    #status { font-size: 12px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <select id="camSelect"><option value="">Loading cameras...</option></select>
+    <button id="toggleVisionBtn" type="button">Pause AI</button>
+  </div>
+  <video id="camFeed" autoplay playsinline muted></video>
+  <div id="status">Waiting for camera...</div>
+
+  <script type="module">
+    import {
+      FaceDetector,
+      GestureRecognizer,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const camSelect = document.getElementById("camSelect");
+    const camFeed = document.getElementById("camFeed");
+    const toggleVisionBtn = document.getElementById("toggleVisionBtn");
+    const statusEl = document.getElementById("status");
+    const channel = new BroadcastChannel("robot-vision-bus");
+
+    const STORAGE_KEY = "robot_cam_device_id";
+    let currentStream = null;
+    let visionPaused = false;
+    let trackersReady = false;
+    let faceDetector = null;
+    let gestureRecognizer = null;
+
+    toggleVisionBtn.addEventListener("click", () => {
+      visionPaused = !visionPaused;
+      toggleVisionBtn.textContent = visionPaused ? "Resume AI" : "Pause AI";
+      statusEl.textContent = visionPaused ? "AI paused (low load)" : "AI running";
+    });
+
+    async function listCameras() {
+      const tempStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } }
+      });
+      tempStream.getTracks().forEach((t) => t.stop());
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === "videoinput");
+      const savedId = localStorage.getItem(STORAGE_KEY);
+
+      camSelect.innerHTML = "";
+      cams.forEach((cam, i) => {
+        const opt = document.createElement("option");
+        opt.value = cam.deviceId;
+        opt.textContent = cam.label || `Camera ${i + 1}`;
+        if (savedId && cam.deviceId === savedId) opt.selected = true;
+        camSelect.appendChild(opt);
+      });
+
+      await startCamera();
+    }
+
+    async function startCamera() {
+      if (currentStream) {
+        currentStream.getTracks().forEach((t) => t.stop());
+      }
+      const deviceId = camSelect.value;
+      if (deviceId) localStorage.setItem(STORAGE_KEY, deviceId);
+
+      currentStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 20, max: 24 }
+        }
+      });
+
+      camFeed.srcObject = currentStream;
+      statusEl.textContent = `Active: ${currentStream.getVideoTracks()[0].label}`;
+    }
+
+    async function initTrackers() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+
+      faceDetector = await FaceDetector.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO"
+      });
+
+      gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-tasks/gesture_recognizer/gesture_recognizer.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 1
+      });
+
+      trackersReady = true;
+      statusEl.textContent = "Trackers ready";
+
+      let lastTime = -1;
+      let lastInferMs = 0;
+      let tick = 0;
+
+      function loop(nowMs) {
+        if (
+          !visionPaused &&
+          !document.hidden &&
+          trackersReady &&
+          camFeed.readyState >= 2 &&
+          camFeed.currentTime !== lastTime &&
+          nowMs - lastInferMs >= 95
+        ) {
+          lastInferMs = nowMs;
+          lastTime = camFeed.currentTime;
+          tick++;
+          const ts = performance.now();
+
+          const faceRes = faceDetector.detectForVideo(camFeed, ts);
+          if (faceRes.detections.length > 0) {
+            const box = faceRes.detections[0].boundingBox;
+            const cx = (box.originX + box.width / 2) / camFeed.videoWidth;
+            const cy = (box.originY + box.height / 2) / camFeed.videoHeight;
+            channel.postMessage({ type: "face", x: 1 - cx, y: cy });
+          }
+
+          if (tick % 2 === 0) {
+            const handRes = gestureRecognizer.recognizeForVideo(camFeed, ts);
+            if (handRes.gestures && handRes.gestures.length > 0) {
+              const top = handRes.gestures[0][0];
+              if (top.categoryName !== "None" && top.score > 0.65) {
+                channel.postMessage({ type: "gesture", name: top.categoryName });
+              }
+            }
+          }
+        }
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    camSelect.addEventListener("change", startCamera);
+    await listCameras();
+    await initTrackers();
+  </script>
+</body>
+</html>
